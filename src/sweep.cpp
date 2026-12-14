@@ -170,8 +170,7 @@ InverseAdvectionOperator::InverseAdvectionOperator(mfem::ParFiniteElementSpace &
 	MultiGroupCoefficient &total, const BoundaryConditionMap &bc_map, int use_lumping)
 	: fes(_fes), mesh(*_fes.GetParMesh()), quad(_quad), total(total), lump(use_lumping),
 	  mats(_fes, total, use_lumping),
-	  scheduler(*_fes.GetParMesh(), _quad, bc_map),
-	  kernel(_fes, _quad, mats, scheduler)
+	  bc_map(bc_map)
 {
 	if (lump) {
 		const auto *fec = fes.FEColl();
@@ -187,9 +186,18 @@ InverseAdvectionOperator::InverseAdvectionOperator(mfem::ParFiniteElementSpace &
 	// set operator sizes to size of psi
 	height = width = TotalExtent(psi_ext);
 
-	// allocate parallel exchange buffer
+	// extents of the parallel exchange buffer; the buffer itself is allocated with
+	// the scheduler on first use (EnsureSweep)
 	const auto Ndof_fnbr = fes.GetFaceNbrVSize(); // spatial DOF in ghost buffer
 	psi_fnbr_ext = TransportVectorExtents(G, Nomega, Ndof_fnbr);
+}
+
+void InverseAdvectionOperator::EnsureSweep() const
+{
+	if (scheduler) return;
+	scheduler = std::make_unique<SweepScheduler>(mesh, quad, bc_map);
+	kernel = std::make_unique<DenseSnKernel>(fes, quad, mats, *scheduler);
+	// allocate parallel exchange buffer
 	psi_fnbr.SetSize(TotalExtent(psi_fnbr_ext));
 	psi_fnbr = 0.0;
 }
@@ -217,11 +225,12 @@ void InverseAdvectionOperator::SetupKernel(const mfem::Vector &source, mfem::Vec
 {
 	assert(source.Size() == Width());
 	assert(psi.Size() == Height());
-	kernel.Bind(source, psi, psi_fnbr);
-	kernel.time_dependent = is_time_dependent;
-	kernel.time_absorption = time_absorption;
-	kernel.fixup_op = (apply_fixup) ? fixup_op : nullptr;
-	kernel.fixup_monitor = fixup_monitor;
+	EnsureSweep();
+	kernel->Bind(source, psi, psi_fnbr);
+	kernel->time_dependent = is_time_dependent;
+	kernel->time_absorption = time_absorption;
+	kernel->fixup_op = (apply_fixup) ? fixup_op : nullptr;
+	kernel->fixup_monitor = fixup_monitor;
 }
 
 void InverseAdvectionOperator::Mult_Upwind(const mfem::Vector &source, mfem::Vector &psi) const
@@ -229,8 +238,8 @@ void InverseAdvectionOperator::Mult_Upwind(const mfem::Vector &source, mfem::Vec
 	mfem::StopWatch timer;
 	timer.Start();
 	SetupKernel(source, psi);
-	scheduler.Sweep(kernel);
-	kernel.LogFixup();
+	scheduler->Sweep(*kernel);
+	kernel->LogFixup();
 	timer.Stop();
 	TimingLog.Log("sweep", timer.RealTime());
 
@@ -243,8 +252,8 @@ void InverseAdvectionOperator::Mult_BlockJacobi(const mfem::Vector &source, mfem
 	timer.Start();
 	SetupKernel(source, psi);
 	// sweep with the lagged ghost data, then refresh it for the next PBJ sweep
-	scheduler.Sweep(kernel, true);
-	kernel.LogFixup();
+	scheduler->Sweep(*kernel, true);
+	kernel->LogFixup();
 	ExchangeGhost(psi);
 	timer.Stop();
 	TimingLog.Log("pbj sweep", timer.RealTime());
@@ -254,6 +263,7 @@ void InverseAdvectionOperator::Mult_BlockJacobi(const mfem::Vector &source, mfem
 
 void InverseAdvectionOperator::ExchangeGhost(const mfem::Vector &psi) const
 {
+	EnsureSweep(); // psi_fnbr is allocated on first use
 	const auto Nomega = quad.Size();
 	const auto G = psi_ext.extent(0);
 
@@ -315,7 +325,8 @@ void InverseAdvectionOperator::WriteGlobalGraphToDot(std::string prefix) const
 	const auto G = psi_ext.extent(0);
 	std::vector<std::string> omega_str = {"mu", "eta", "xi"};
 	mfem::Vector opac(G);
-	scheduler.WriteGlobalGraphToDot(prefix, [&](std::ostream &out, int e, int a) {
+	EnsureSweep();
+	scheduler->WriteGlobalGraphToDot(prefix, [&](std::ostream &out, int e, int a) {
 		const auto &Omega = quad.GetOmega(a);
 		auto &trans = *mesh.GetElementTransformation(e);
 		const auto &ip = mfem::Geometries.GetCenter(trans.GetGeometryType());
@@ -391,7 +402,8 @@ void AdvectionOperator::Mult(const mfem::Vector &x, mfem::Vector &y) const
 	const auto G = psi_ext.extent(0); 
 	const auto &quad = Linv.quad; 
 	const auto Nomega = quad.Size(); 
-	const auto &sched = Linv.scheduler;
+	Linv.EnsureSweep(); // scheduler and psi_fnbr are built on first use
+	const auto &sched = *Linv.scheduler;
 	const auto &mats = Linv.mats;
 
 	TransportVectorView xview(x.GetData(), psi_ext); 
@@ -543,7 +555,8 @@ double AdvectionOperator::ComputeBalance(const mfem::Vector &psi) const
 	const auto G = psi_ext.extent(0); 
 	const auto &quad = Linv.quad; 
 	const auto Nomega = quad.Size(); 
-	const auto &sched = Linv.scheduler;
+	Linv.EnsureSweep(); // scheduler and psi_fnbr are built on first use
+	const auto &sched = *Linv.scheduler;
 
 	const auto &mats = Linv.mats;
 

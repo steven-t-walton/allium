@@ -8,6 +8,7 @@
 #include "fixup.hpp"
 #include "dg_local_matrices.hpp"
 #include "sweep_scheduler.hpp"
+#include <memory>
 
 class MultiGroupEnergyGrid; // forward declare to prevent compile dependency
 class MultiGroupCoefficient;
@@ -96,9 +97,14 @@ protected:
 	int lump = 0;
 	// element and face matrices of the local sweep systems
 	DGLocalMatrices mats;
-	// graph over (element, angle) and its parallel traversal
-	SweepScheduler scheduler;
-	mutable DenseSnKernel kernel;
+	// boundary conditions, kept for the lazy construction of the scheduler
+	BoundaryConditionMap bc_map;
+	// graph over (element, angle) and its parallel traversal, and the dense kernel.
+	// Built on first use (EnsureSweep): a caller that only needs the local matrices
+	// (e.g. a tensor sweep with its own scheduler) does not pay for the graph over
+	// all (element, angle) nodes or the psi sized face neighbor buffer.
+	mutable std::unique_ptr<SweepScheduler> scheduler;
+	mutable std::unique_ptr<DenseSnKernel> kernel;
 
 	// time-dependent sweep data
 	bool is_time_dependent = false;
@@ -120,6 +126,9 @@ protected:
 
 	// halo exchange of psi into psi_fnbr (all ordinates and groups)
 	void ExchangeGhost(const mfem::Vector &psi) const;
+	// build the scheduler and the dense kernel and allocate psi_fnbr, once; every
+	// use of them goes through here (const: the members are mutable caches)
+	void EnsureSweep() const;
 public:
 	InverseAdvectionOperator(mfem::ParFiniteElementSpace &_fes, const AngularQuadrature &_quad,
 		MultiGroupCoefficient &total, const BoundaryConditionMap &bc_map, int lump=0);
@@ -162,7 +171,7 @@ public:
 		apply_fixup = true;
 	}
 	void SetFixupMonitorData(mfem::Vector &x) { fixup_monitor = &x; }
-	void WriteGraphToDot(std::string prefix) const { scheduler.WriteGraphToDot(prefix); }
+	void WriteGraphToDot(std::string prefix) const { EnsureSweep(); scheduler->WriteGraphToDot(prefix); }
 	void WriteGlobalGraphToDot(std::string prefix) const;
 
 	// lumping type accessors
@@ -170,7 +179,7 @@ public:
 
 	// local matrices and graph, e.g. to drive other kernels on the same discretization
 	const DGLocalMatrices &GetLocalMatrices() const { return mats; }
-	const SweepScheduler &GetScheduler() const { return scheduler; }
+	const SweepScheduler &GetScheduler() const { EnsureSweep(); return *scheduler; }
 
 	friend class AdvectionOperator;
 };

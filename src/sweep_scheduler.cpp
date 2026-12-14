@@ -1,4 +1,6 @@
 #include "sweep_scheduler.hpp"
+#include "log.hpp"
+#include <omp.h>
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
@@ -406,12 +408,21 @@ void SweepScheduler::Sweep(SweepKernel &kernel, bool lagged) const
 	// nsweep and local are only modified inside omp single.
 	// vertices traversed, only count owned elements
 	int nsweep = 0;
+	// profile of the traversal (written by the thread in omp single only):
+	// serial section time (bookkeeping, packing, MPI), the part of it spent in
+	// iterations with an empty local wave front (waiting for upstream
+	// processors), and the counts of nonempty wave fronts and of their nodes
+	double t_serial = 0.0, t_wait = 0.0;
+	long waves = 0, wave_nodes = 0;
 	#pragma omp parallel
 	{
 	while (nsweep < num_local) {
 		const int wave_front_size = local.size();
 		// --- sweep on processor-local domain ---
-		#pragma omp for
+		// dynamic scheduling: node costs can vary widely within a wave front (tensor
+		// sweep: the TT ranks differ by node, from 1 in cold cells to tens in warm
+		// ones), and with static chunks every wave front waits for its slowest chunk
+		#pragma omp for schedule(dynamic, 1)
 		for (int sweep_idx=0; sweep_idx<wave_front_size; sweep_idx++) {
 			const auto node = local[sweep_idx];
 			kernel.Solve(node / S, node % S, InEdges(node));
@@ -419,6 +430,8 @@ void SweepScheduler::Sweep(SweepKernel &kernel, bool lagged) const
 
 		#pragma omp single
 		{
+		const double t_single0 = omp_get_wtime();
+		if (wave_front_size > 0) { waves++; wave_nodes += wave_front_size; }
 		// process computed wave front
 		// find next wave front
 		nsweep += wave_front_size;
@@ -443,10 +456,14 @@ void SweepScheduler::Sweep(SweepKernel &kernel, bool lagged) const
 				return ready != 0;
 			});
 		}
+		const double t_single = omp_get_wtime() - t_single0;
+		t_serial += t_single;
+		if (wave_front_size == 0) t_wait += t_single;
 		} // end omp single
 	}
 	} // end omp parallel
 
+	const double t_end0 = omp_get_wtime();
 	if (!lagged) {
 		for (auto &message : sent_messages) {
 			MPI_Wait(&message.request, MPI_STATUS_IGNORE);
@@ -455,6 +472,12 @@ void SweepScheduler::Sweep(SweepKernel &kernel, bool lagged) const
 		MPI_Barrier(comm);
 	}
 	if (nsweep != num_local) MFEM_WARNING("rank " << mesh.GetMyRank() << " didn't sweep all");
+	// traversal profile, summed per step by TimingLog (see the profile variables)
+	TimingLog.Log("sweep serial", t_serial);
+	TimingLog.Log("sweep wait", t_wait);
+	TimingLog.Log("sweep end", omp_get_wtime() - t_end0);
+	TimingLog.Log("sweep wave fronts", double(waves));
+	TimingLog.Log("sweep wave front nodes", double(wave_nodes));
 }
 
 void SweepScheduler::WriteGraphToDot(std::string prefix) const

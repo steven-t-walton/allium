@@ -12,7 +12,9 @@ class InterpolatedTable1D
 {
 private:
 	mfem::Vector x, y;
-	bool log_x, log_y;
+	// linear in x and y unless UseLogX / UseLogY are called (were uninitialized for
+	// the (x, y) constructor, so Eval chose log interpolation at random)
+	bool log_x = false, log_y = false;
 	bool piecewise_constant = false;
 public:
 	InterpolatedTable1D(const std::string &file);
