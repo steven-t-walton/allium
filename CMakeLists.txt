@@ -150,6 +150,16 @@ foreach(exe ${EXE})
 	target_link_libraries(${exename} PRIVATE allium) 
 endforeach()
 
+# --- optional tensor train component (tensor/) ---
+# the tensor sweep and its HOLO driver tensor_green; requires BoBa and Eigen
+option(ENABLE_TENSOR "build the tensor train sweep component (tensor/), requires BoBa and Eigen" OFF)
+if (${ENABLE_TENSOR})
+	message(STATUS "tensor component enabled")
+	add_subdirectory(tensor)
+else()
+	message(STATUS "tensor component disabled")
+endif()
+
 # --- tests --- 
 # put tests under option so GoogleTest is optional requirement
 option(ENABLE_UNIT_TESTS "turn testing on, requires GoogleTest" OFF) 
